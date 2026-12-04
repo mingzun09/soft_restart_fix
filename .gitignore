@@ -11,7 +11,7 @@ out/
 changelog.md
 
 # Temporary & test files
-test_*
+/test_*
 *.log
 *.tmp
 
