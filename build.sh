@@ -133,6 +133,7 @@ compile_rust_binary() {
     local clang_wrapper="$2"
     local output_file="$3"
     local linker_env_var="$4"
+    local target_dir="$PROJECT_DIR/target"
 
     echo "----------------------------------------"
     echo "正在编译 [$rust_target] -> $output_file ..."
@@ -144,15 +145,15 @@ compile_rust_binary() {
 
     export "$linker_env_var"="$linker_path"
 
-    cargo build --release --target "$rust_target"
+    cargo build --release --locked --target "$rust_target" --target-dir "$target_dir" || return $?
 
-    local built_bin="target/$rust_target/release/pid_wrap"
+    local built_bin="$target_dir/$rust_target/release/pid_wrap"
     if [ ! -f "$built_bin" ]; then
         echo "错误: 编译产物不存在: $built_bin" >&2
         return 1
     fi
 
-    cp -f "$built_bin" "$output_file"
+    cp -f "$built_bin" "$output_file" || return $?
 
     if [ -x "$TOOLCHAIN/llvm-strip" ]; then
         "$TOOLCHAIN/llvm-strip" -s "$output_file" 2>/dev/null || true
