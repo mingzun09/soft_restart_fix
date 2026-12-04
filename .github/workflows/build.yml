@@ -21,10 +21,26 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Test Python helpers
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Validate build and release versions
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            # The tagged update.json may still describe the previous release.
+            git fetch --no-tags --depth=1 origin refs/heads/main
+            git show FETCH_HEAD:update.json | python3 scripts/check_release.py --tag "$GITHUB_REF_NAME" --advertised-json -
+          else
+            python3 scripts/check_release.py
+          fi
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android, armv7-linux-androideabi, x86_64-linux-android, i686-linux-android
+
+      - name: Test PID wrap recovery
+        run: cargo test --locked
 
       - name: Setup Android NDK
         uses: nttld/setup-ndk@v1
@@ -93,6 +109,11 @@ jobs:
 
           echo "=== 自动生成的完整 changelog.md ==="
           cat changelog.md
+
+      - name: Recheck advertised version before publishing
+        run: |
+          git fetch --no-tags --depth=1 origin refs/heads/main
+          git show FETCH_HEAD:update.json | python3 scripts/check_release.py --tag "$GITHUB_REF_NAME" --advertised-json -
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2

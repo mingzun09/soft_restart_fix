@@ -22,29 +22,28 @@ jobs:
           import subprocess
           from urllib.parse import quote
 
-          props = dict(
-              line.split("=", 1)
-              for line in Path("module.prop").read_text(encoding="utf-8").splitlines()
-              if "=" in line and not line.startswith("#")
-          )
+          from scripts.check_release import check_release, read_advertised_version, read_local_version
+
+          module_content = Path("module.prop").read_text(encoding="utf-8")
+          cargo_content = Path("Cargo.toml").read_text(encoding="utf-8")
+          local = read_local_version(module_content, cargo_content)
           tag = os.environ["GITHUB_REF_NAME"]
-          if props["version"] != tag:
+          if local.version != tag:
               raise SystemExit("Release tag must match module.prop version.")
-          version_code = int(props["versionCode"])
-          if version_code <= 0:
-              raise SystemExit("module.prop versionCode must be positive.")
+          version_code = local.version_code
 
           repo = os.environ["GITHUB_REPOSITORY"]
           endpoint = f"repos/{repo}/contents/update.json"
           current = json.loads(subprocess.check_output(
               ["gh", "api", endpoint + "?ref=main"], text=True
           ))
-          previous = json.loads(base64.b64decode(current["content"]))
-          if version_code < int(previous["versionCode"]):
+          previous_content = base64.b64decode(current["content"]).decode("utf-8")
+          previous = json.loads(previous_content)
+          advertised = read_advertised_version(previous_content)
+          if version_code < advertised.version_code:
               print("A newer version is already advertised; skipping update.json.")
               raise SystemExit(0)
-          if version_code == int(previous["versionCode"]) and tag != previous["version"]:
-              raise SystemExit("Increase module.prop versionCode for a new version.")
+          print(check_release(module_content, cargo_content, tag, previous_content))
 
           release_url = f'{os.environ["GITHUB_SERVER_URL"]}/{repo}/releases/download/{quote(tag, safe="")}'
           manifest = {
