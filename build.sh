@@ -168,42 +168,95 @@ compile_rust_binary "i686-linux-android" "i686-linux-android${API_LEVEL}-clang" 
 
 chmod +x bin/* *.sh 2>/dev/null || true
 
-# 6. 打包 ZIP（优先 Python3，回退至 zip 命令）
+# 6. 打包 ZIP（优先 Python3，回退至 zip + unzip）
 ZIP_NAME="soft_restart_fix.zip"
+ZIP_PATH="$PROJECT_DIR/$ZIP_NAME"
+PACKAGE_FILES=(
+    "module.prop"
+    "customize.sh"
+    "emulated-soft-reboot.sh"
+    "bin/pid_wrap_arm64"
+    "bin/pid_wrap_armeabi"
+    "bin/pid_wrap_x86"
+    "bin/pid_wrap_x86_64"
+)
+PACKAGE_TMP=""
+
+# 只清理本次 mktemp 创建的文件，保留正式包；失败时明确旧包不是本次产物。
+cleanup_package() {
+    local status=$?
+    case "$PACKAGE_TMP" in
+        "$PROJECT_DIR"/.soft_restart_fix.*)
+            rm -f -- "$PACKAGE_TMP"
+            ;;
+    esac
+    if [ "$status" -ne 0 ]; then
+        echo "错误: 打包未完成，$ZIP_PATH 未更新；请勿将已有 ZIP 作为本次构建结果。" >&2
+    fi
+    return "$status"
+}
+trap cleanup_package EXIT
 
 echo "----------------------------------------"
 echo "正在打包 $ZIP_NAME ..."
 
-if command -v python3 >/dev/null 2>&1; then
-    python3 -c '
-import zipfile, os
+for item in "${PACKAGE_FILES[@]}"; do
+    if [ ! -f "$item" ]; then
+        echo "错误: 待打包必需文件不存在或不是普通文件: $item" >&2
+        exit 1
+    fi
+done
 
-zip_filename = "'"$ZIP_NAME"'"
-files_to_pack = [
-    "module.prop",
-    "customize.sh",
-    "emulated-soft-reboot.sh",
-    "bin/pid_wrap_arm64",
-    "bin/pid_wrap_armeabi",
-    "bin/pid_wrap_x86",
-    "bin/pid_wrap_x86_64"
-]
-
-with zipfile.ZipFile(zip_filename, "w", zipfile.ZIP_DEFLATED) as zf:
-    for item in files_to_pack:
-        if os.path.exists(item):
-            zf.write(item)
-        else:
-            print(f"警告: 待打包文件不存在: {item}")
-print(f"Zip 包生成成功: {zip_filename}")
-'
-elif command -v zip >/dev/null 2>&1; then
-    rm -f "$ZIP_NAME"
-    zip -r -q "$ZIP_NAME" module.prop customize.sh emulated-soft-reboot.sh bin/
-    echo "Zip 包生成成功: $ZIP_NAME"
-else
-    echo "错误: 未找到 python3 或 zip 命令，无法打包" >&2
+if [ -d "$ZIP_PATH" ]; then
+    echo "错误: ZIP 输出路径是目录: $ZIP_PATH" >&2
     exit 1
 fi
 
-ls -lh "$ZIP_NAME"
+# 临时产物与正式包位于同一文件系统，校验全部通过后再原子替换。
+PACKAGE_TMP="$(mktemp "$PROJECT_DIR/.soft_restart_fix.XXXXXX")"
+if command -v python3 >/dev/null 2>&1; then
+    python3 - "$PACKAGE_TMP" "${PACKAGE_FILES[@]}" <<'PACKAGE_PY'
+import os
+import sys
+import zipfile
+
+zip_filename, *files_to_pack = sys.argv[1:]
+missing = [item for item in files_to_pack if not os.path.isfile(item)]
+if missing:
+    raise SystemExit("必需文件缺失: " + ", ".join(missing))
+
+with zipfile.ZipFile(zip_filename, "w", zipfile.ZIP_DEFLATED) as zf:
+    for item in files_to_pack:
+        zf.write(item, arcname=item)
+
+with zipfile.ZipFile(zip_filename, "r") as zf:
+    if zf.namelist() != files_to_pack:
+        raise SystemExit("ZIP 条目与必需文件清单不一致")
+    bad_file = zf.testzip()
+    if bad_file is not None:
+        raise SystemExit("ZIP 数据校验失败: " + bad_file)
+PACKAGE_PY
+elif command -v zip >/dev/null 2>&1; then
+    if ! command -v unzip >/dev/null 2>&1; then
+        echo "错误: zip 后备打包还需要 unzip，用于检查 ZIP 条目和数据完整性。" >&2
+        exit 1
+    fi
+    # 输出至新临时文件，避免更新旧 ZIP 时保留历史条目；禁止递归打入 bin/。
+    zip -q - "${PACKAGE_FILES[@]}" > "$PACKAGE_TMP"
+    actual_entries="$(unzip -Z1 "$PACKAGE_TMP")"
+    expected_entries="$(printf '%s\n' "${PACKAGE_FILES[@]}")"
+    if [ "$actual_entries" != "$expected_entries" ]; then
+        echo "错误: ZIP 条目与必需文件清单不一致。" >&2
+        exit 1
+    fi
+    unzip -tq "$PACKAGE_TMP"
+else
+    echo "错误: 未找到 python3 或 zip 命令，无法打包。" >&2
+    exit 1
+fi
+
+mv -f -- "$PACKAGE_TMP" "$ZIP_PATH"
+PACKAGE_TMP=""
+trap - EXIT
+echo "Zip 包生成成功: $ZIP_PATH"
+ls -lh "$ZIP_PATH"
