@@ -1,7 +1,7 @@
 # Soft Reboot PID Fix (软重启 PID 修复)
 
 [![KernelSU](https://img.shields.io/badge/KernelSU-Module-brightgreen.svg)](https://kernelsu.org/)
-[![Build and Release](https://github.com/youfeng11/soft_restart_fix/actions/workflows/build.yml/badge.svg)](https://github.com/youfeng11/soft_restart_fix/actions/workflows/build.yml)
+[![Build and Release](https://github.com/mingzun09/soft_restart_fix/actions/workflows/build.yml/badge.svg)](https://github.com/mingzun09/soft_restart_fix/actions/workflows/build.yml)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 
 **Languages / 语言:** [English](#english) | [简体中文](#简体中文) | [Standalone English README](README_EN.md)
@@ -14,7 +14,7 @@ A PID wraparound module for Android KernelSU. Before a soft reboot it tries to b
 
 ### Installation
 
-1. Download `soft_restart_fix.zip` from [Releases](https://github.com/youfeng11/soft_restart_fix/releases).
+1. Download `soft_restart_fix.zip` from [Releases](https://github.com/mingzun09/soft_restart_fix/releases).
 2. In KernelSU Manager, open the Modules page and install it from local storage.
 3. If the manager asks for a reboot, reboot the device first, then use KernelSU's soft reboot feature.
 4. After the soft reboot, check the module description and the log.
@@ -39,7 +39,7 @@ The status reflects the most recent run only. It does not guarantee the final PI
 
 ### How it works
 
-The module first shrinks `pid_max` temporarily and triggers PID wraparound by creating child processes that exit immediately, then restores the original value. If the fast path is unavailable, it falls back to looping child processes until the wraparound happens naturally. The tool skips the operation entirely when its own PID is below `1280`.
+The module first shrinks `pid_max` temporarily and triggers PID wraparound by creating child processes that exit immediately, then restores the original value. If the fast path is unavailable, it falls back to looping child processes until a PID drop is observed, with a limit of 65,536 creation attempts and a one-second time budget measured from entry into the fallback path. The budget is checked before each attempt; it cannot interrupt a blocked system call. If either budget is exhausted, the tool reports an error and exits. The tool skips the operation entirely when its own PID is below `1280`.
 
 ### Logging and localization
 
@@ -58,7 +58,7 @@ Install a Rust toolchain (with rustup) and the Android NDK, then run the followi
 .\build.ps1 -NdkPath "D:\SDK\ndk\26.1.10909125"
 ```
 
-**Linux / macOS (Bash plus Python 3 or `zip`):**
+**Linux / macOS (Bash plus Python 3, or both `zip` and `unzip`):**
 
 ```bash
 ./build.sh
@@ -81,7 +81,7 @@ This project is licensed under the [Apache License 2.0](LICENSE).
 
 ### 安装与使用
 
-1. 从 [Releases](https://github.com/youfeng11/soft_restart_fix/releases) 下载 `soft_restart_fix.zip`。
+1. 从 [Releases](https://github.com/mingzun09/soft_restart_fix/releases) 下载 `soft_restart_fix.zip`。
 2. 在 KernelSU 管理器的模块页面选择从本地安装。
 3. 如管理器提示需要重启，先重启设备，再使用 KernelSU 的软重启功能。
 4. 软重启后查看模块简介和日志。
@@ -106,7 +106,7 @@ This project is licensed under the [Apache License 2.0](LICENSE).
 
 ### 工作原理
 
-优先临时缩小 `pid_max`，通过创建立即退出的子进程触发 PID 回绕，随后尝试恢复原值。快速路径不可用时，改用循环创建子进程等待自然回绕；工具自身 PID 小于 `1280` 时直接跳过。
+优先临时缩小 `pid_max`，通过创建立即退出的子进程触发 PID 回绕，随后尝试恢复原值。快速路径不可用时，改用循环创建子进程等待 PID 下降，最多尝试 65,536 次，并从进入备用路径时起计算 1 秒时间预算。每次创建前检查预算，无法中断已经阻塞的系统调用；任一预算耗尽后记录错误并退出。工具自身 PID 小于 `1280` 时直接跳过。
 
 ### 日志与本地化
 
@@ -125,7 +125,7 @@ This project is licensed under the [Apache License 2.0](LICENSE).
 .\build.ps1 -NdkPath "D:\SDK\ndk\26.1.10909125"
 ```
 
-**Linux / macOS（还需 Bash，以及 Python 3 或 `zip`）：**
+**Linux / macOS（需 Bash，以及 Python 3；无 Python 时需同时有 `zip` 和 `unzip`）：**
 
 ```bash
 ./build.sh

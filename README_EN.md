@@ -1,7 +1,7 @@
 # Soft Reboot PID Fix
 
 [![KernelSU](https://img.shields.io/badge/KernelSU-Module-brightgreen.svg)](https://kernelsu.org/)
-[![Build and Release](https://github.com/youfeng11/soft_restart_fix/actions/workflows/build.yml/badge.svg)](https://github.com/youfeng11/soft_restart_fix/actions/workflows/build.yml)
+[![Build and Release](https://github.com/mingzun09/soft_restart_fix/actions/workflows/build.yml/badge.svg)](https://github.com/mingzun09/soft_restart_fix/actions/workflows/build.yml)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 
 **Language:** English | [简体中文](README.md#简体中文)
@@ -10,7 +10,7 @@ A PID wraparound module for Android KernelSU. Before a soft reboot it tries to b
 
 ## Installation
 
-1. Download `soft_restart_fix.zip` from [Releases](https://github.com/youfeng11/soft_restart_fix/releases).
+1. Download `soft_restart_fix.zip` from [Releases](https://github.com/mingzun09/soft_restart_fix/releases).
 2. In KernelSU Manager, open the Modules page and install it from local storage.
 3. If the manager asks for a reboot, reboot the device first, then use KernelSU's soft reboot feature.
 4. After the soft reboot, check the module description and the log.
@@ -35,7 +35,7 @@ The status reflects the most recent run only. It does not guarantee the final PI
 
 ## How it works
 
-The module first shrinks `pid_max` temporarily and triggers PID wraparound by creating child processes that exit immediately, then restores the original value. If the fast path is unavailable, it falls back to looping child processes until the wraparound happens naturally. The tool skips the operation entirely when its own PID is below `1280`.
+The module first shrinks `pid_max` temporarily and triggers PID wraparound by creating child processes that exit immediately, then restores the original value. If the fast path is unavailable, it falls back to looping child processes until a PID drop is observed, with a limit of 65,536 creation attempts and a one-second time budget measured from entry into the fallback path. The budget is checked before each attempt; it cannot interrupt a blocked system call. If either budget is exhausted, the tool reports an error and exits. The tool skips the operation entirely when its own PID is below `1280`.
 
 ## Logging and localization
 
@@ -54,7 +54,7 @@ Install a Rust toolchain (with rustup) and the Android NDK, then run the followi
 .\build.ps1 -NdkPath "D:\SDK\ndk\26.1.10909125"
 ```
 
-**Linux / macOS (Bash plus Python 3 or `zip`):**
+**Linux / macOS (Bash plus Python 3, or both `zip` and `unzip`):**
 
 ```bash
 ./build.sh
