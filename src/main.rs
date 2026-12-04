@@ -3,12 +3,16 @@ use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// 安全低位阈值：若当前 PID 已低于此值，说明刚开机或刚完成回绕，无需重复操作
 const SAFE_LOW_PID_THRESHOLD: libc::pid_t = 1280;
 /// 临时 pid_max 的最低安全下限（避开 300~1500 之间密集的 init/kworker 占用区，防止 EAGAIN）
 const MIN_SAFE_TEMP_PID_MAX: i64 = 2048;
+/// 备用路径的总创建尝试预算，失败的 clone 也计入。
+const FALLBACK_MAX_ATTEMPTS: u64 = 65_536;
+/// 从进入备用路径起计时；循环检查无法抢占单次阻塞的系统调用。
+const FALLBACK_TIME_BUDGET: Duration = Duration::from_secs(1);
 
 struct Logger {
     file: Option<File>,
@@ -566,38 +570,96 @@ fn try_fast_wrap(cur_pid: libc::pid_t, logger: &mut Logger) -> std::io::Result<b
     Ok(true)
 }
 
-// 兜底方案：常规循环回绕（回绕即停）
-fn fallback_wrap(init_pid: libc::pid_t, logger: &mut Logger, ts_start: Instant) -> bool {
-    logger.log_info("[pid_wrap] ⚠️ Fast path unavailable, downgrading to normal-loop wraparound (burning PIDs one by one)... / 极速通道不可用，降级进入常规循环回绕\n");
+#[derive(Debug, PartialEq, Eq)]
+enum FallbackWrapStop {
+    Wrapped,
+    AttemptBudget,
+    TimeBudget,
+    ConsecutiveFailures,
+}
 
-    // 绑定至超大核，减少跨核缓存失效
-    bind_to_prime_core(logger);
+#[derive(Debug)]
+struct FallbackWrapStats {
+    stop: FallbackWrapStop,
+    attempts: u64,
+    pid: libc::pid_t,
+}
 
+// 仅供备用路径使用；注入 PID 和已用时间，测试无需创建进程或修改系统参数。
+fn run_fallback_wrap(
+    init_pid: libc::pid_t,
+    mut next_pid: impl FnMut() -> libc::pid_t,
+    mut elapsed: impl FnMut() -> Duration,
+) -> FallbackWrapStats {
     let mut last = init_pid;
-    let mut fork_count: u64 = 0;
-    let mut consecutive_failures: u32 = 0;
-    let final_pid: libc::pid_t;
+    let mut attempts = 0;
+    let mut consecutive_failures = 0;
 
-    loop {
-        fork_count += 1;
-        let p = unsafe { fast_vfork_exit() };
+    let stop = loop {
+        // 每次创建前检查预算，不再发起预算外的调用；已发起的调用不能被抢占。
+        if attempts >= FALLBACK_MAX_ATTEMPTS {
+            break FallbackWrapStop::AttemptBudget;
+        }
+        if elapsed() >= FALLBACK_TIME_BUDGET {
+            break FallbackWrapStop::TimeBudget;
+        }
+
+        attempts += 1;
+        let p = next_pid();
         if p < 0 {
             consecutive_failures += 1;
             if consecutive_failures >= 100 {
-                logger
-                    .log_err("[pid_wrap] Reached 100 consecutive clone failures; system resources limited, aborting fallback wraparound / 连续 clone 失败达到 100 次，系统资源受限，中止降级回绕\n");
-                return false;
+                break FallbackWrapStop::ConsecutiveFailures;
             }
             std::thread::yield_now();
             continue;
         }
         consecutive_failures = 0;
         if p < last {
-            // 一旦回绕到低位，立刻退出！
-            final_pid = p;
-            break;
+            last = p;
+            break FallbackWrapStop::Wrapped;
         }
         last = p;
+    };
+
+    FallbackWrapStats {
+        stop,
+        attempts,
+        pid: last,
+    }
+}
+
+// 兜底方案：常规循环回绕（回绕即停，并限制总创建尝试与运行时间）
+fn fallback_wrap(init_pid: libc::pid_t, logger: &mut Logger, ts_start: Instant) -> bool {
+    let fallback_start = Instant::now();
+    logger.log_info("[pid_wrap] ⚠️ Fast path unavailable, downgrading to normal-loop wraparound (burning PIDs one by one)... / 极速通道不可用，降级进入常规循环回绕\n");
+
+    // 绑定至超大核，减少跨核缓存失效
+    bind_to_prime_core(logger);
+
+    let stats = run_fallback_wrap(
+        init_pid,
+        || unsafe { fast_vfork_exit() },
+        || fallback_start.elapsed(),
+    );
+    let stop_reason = match stats.stop {
+        FallbackWrapStop::Wrapped => None,
+        FallbackWrapStop::AttemptBudget => Some("attempt limit reached / 达到总创建尝试次数上限"),
+        FallbackWrapStop::TimeBudget => Some("time budget reached / 达到备用路径运行时间预算"),
+        FallbackWrapStop::ConsecutiveFailures => {
+            Some("100 consecutive clone failures / 连续 clone 失败达到 100 次，系统资源受限")
+        }
+    };
+    if let Some(reason) = stop_reason {
+        logger.log_err(&format!(
+            "[pid_wrap] Fallback stopped / 降级回绕中止: {}; clone attempts / 创建尝试: {}, fallback elapsed / 备用耗时: {:.2} ms (budget / 预算: {} attempts / 次, {} ms)\n",
+            reason,
+            stats.attempts,
+            fallback_start.elapsed().as_secs_f64() * 1000.0,
+            FALLBACK_MAX_ATTEMPTS,
+            FALLBACK_TIME_BUDGET.as_millis()
+        ));
+        return false;
     }
 
     let elapsed = ts_start.elapsed();
@@ -606,7 +668,7 @@ fn fallback_wrap(init_pid: libc::pid_t, logger: &mut Logger, ts_start: Instant) 
 
     logger.log_info(&format!(
         "[pid_wrap] Fallback done: {} clones in total, final low PID={}, elapsed: {:.2} ms ({:.2} s) / 降级通道完成\n",
-        fork_count, final_pid, ms, s
+        stats.attempts, stats.pid, ms, s
     ));
     true
 }
@@ -825,6 +887,120 @@ mod tests {
                 libc::sigismember(&after, signal)
             });
         }
+    }
+
+    #[test]
+    fn fallback_wraps_after_a_successful_pid_drop() {
+        let mut pids = [20001, -1, 300].into_iter();
+        let stats = run_fallback_wrap(20000, || pids.next().unwrap(), || Duration::ZERO);
+
+        assert_eq!(stats.stop, FallbackWrapStop::Wrapped);
+        assert_eq!(stats.attempts, 3);
+        assert_eq!(stats.pid, 300);
+        assert!(pids.next().is_none());
+    }
+
+    #[test]
+    fn fallback_attempt_budget_counts_failures_and_resets_failure_streaks() {
+        let mut calls = 0_u64;
+        let stats = run_fallback_wrap(
+            20000,
+            || {
+                calls += 1;
+                assert!(calls <= FALLBACK_MAX_ATTEMPTS);
+                // 99 次失败后成功一次，既不能误触发连续失败退出，也不能漏计失败尝试。
+                if calls % 100 == 0 {
+                    20000 + (calls / 100) as libc::pid_t
+                } else {
+                    -1
+                }
+            },
+            || Duration::ZERO,
+        );
+
+        assert_eq!(stats.stop, FallbackWrapStop::AttemptBudget);
+        assert_eq!(stats.attempts, FALLBACK_MAX_ATTEMPTS);
+        assert_eq!(calls, FALLBACK_MAX_ATTEMPTS);
+        assert_eq!(stats.pid, 20000 + (calls / 100) as libc::pid_t);
+    }
+
+    #[test]
+    fn fallback_accepts_wrap_on_the_last_allowed_attempt() {
+        let mut calls = 0_u64;
+        let stats = run_fallback_wrap(
+            20000,
+            || {
+                calls += 1;
+                if calls == FALLBACK_MAX_ATTEMPTS {
+                    300
+                } else {
+                    20000 + calls as libc::pid_t
+                }
+            },
+            || Duration::ZERO,
+        );
+
+        assert_eq!(stats.stop, FallbackWrapStop::Wrapped);
+        assert_eq!(stats.attempts, FALLBACK_MAX_ATTEMPTS);
+        assert_eq!(calls, FALLBACK_MAX_ATTEMPTS);
+        assert_eq!(stats.pid, 300);
+    }
+
+    #[test]
+    fn fallback_time_budget_stops_before_another_attempt() {
+        let mut times = [
+            Duration::ZERO,
+            Duration::from_millis(999),
+            FALLBACK_TIME_BUDGET,
+        ]
+        .into_iter();
+        let mut calls = 0;
+        let stats = run_fallback_wrap(
+            20000,
+            || {
+                calls += 1;
+                20000 + calls
+            },
+            || times.next().unwrap(),
+        );
+
+        assert_eq!(stats.stop, FallbackWrapStop::TimeBudget);
+        assert_eq!(stats.attempts, 2);
+        assert_eq!(calls, 2);
+        assert_eq!(stats.pid, 20002);
+        assert!(times.next().is_none());
+    }
+
+    #[test]
+    fn fallback_does_not_attempt_clone_if_time_budget_is_already_spent() {
+        let stats = run_fallback_wrap(
+            20000,
+            || panic!("clone must not be called after the time budget"),
+            || FALLBACK_TIME_BUDGET,
+        );
+
+        assert_eq!(stats.stop, FallbackWrapStop::TimeBudget);
+        assert_eq!(stats.attempts, 0);
+        assert_eq!(stats.pid, 20000);
+    }
+
+    #[test]
+    fn fallback_stops_after_one_hundred_consecutive_failures() {
+        let mut calls = 0;
+        let stats = run_fallback_wrap(
+            20000,
+            || {
+                calls += 1;
+                assert!(calls <= 100);
+                -1
+            },
+            || Duration::ZERO,
+        );
+
+        assert_eq!(stats.stop, FallbackWrapStop::ConsecutiveFailures);
+        assert_eq!(stats.attempts, 100);
+        assert_eq!(calls, 100);
+        assert_eq!(stats.pid, 20000);
     }
 
     #[test]
